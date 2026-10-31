@@ -1,6 +1,6 @@
 <script>
   import { onMount, onDestroy, tick, createEventDispatcher } from 'svelte';
-  import { lookupWord, speak, stopSpeaking } from './api.js';
+  import { lookupWord, suggestWords, speak, stopSpeaking } from './api.js';
 
   export let word = '';
   export let x = 0;
@@ -26,6 +26,7 @@
   }
 
   let lookupSeq = 0;
+  let suggestions = [];
 
   async function fetchDefinition(w) {
     if (!w || !w.trim()) return;
@@ -33,6 +34,7 @@
     loading = true;
     error = null;
     entry = null;
+    suggestions = [];
 
     try {
       const res = await lookupWord(w.trim());
@@ -45,6 +47,13 @@
     } catch (err) {
       if (seq !== lookupSeq) return;
       error = err.message || `No definition found for "${w}"`;
+      // Offer similar spellings; they arrive after the message so the popover is not held up
+      suggestWords(w.trim()).then((list) => {
+        if (seq === lookupSeq) {
+          suggestions = list;
+          tick().then(adjustPosition);
+        }
+      }).catch(() => {});
     } finally {
       if (seq === lookupSeq) {
         loading = false;
@@ -263,6 +272,10 @@
       </div>
     </div>
 
+    {#if entry?.note}
+      <div class="dict-note">{entry.note}</div>
+    {/if}
+
     <!-- Quick search within popover -->
     <form class="dict-search-form" on:submit={handleSearchSubmit}>
       <input
@@ -298,6 +311,14 @@
         </svg>
         <p class="dict-err-title">{error}</p>
         <p class="dict-err-hint">Check your spelling or make sure you are connected to the internet.</p>
+        {#if suggestions.length > 0}
+          <div class="dict-suggest">
+            <span class="dict-suggest-label">Did you mean</span>
+            {#each suggestions as s}
+              <button type="button" class="dict-syn-tag" on:click={() => { searchWord = s; fetchDefinition(s); }}>{s}</button>
+            {/each}
+          </div>
+        {/if}
       </div>
     {:else if entry && entry.meanings && entry.meanings.length > 0}
       <div class="dict-meanings">
@@ -481,6 +502,27 @@
   @keyframes pulseSpeaker {
     from { transform: scale(1); }
     to { transform: scale(1.15); }
+  }
+
+  .dict-note {
+    margin-top: 2px;
+    font-size: 0.75rem;
+    font-style: italic;
+    color: var(--fg-tertiary);
+  }
+
+  .dict-suggest {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 10px;
+  }
+
+  .dict-suggest-label {
+    font-size: 0.75rem;
+    color: var(--fg-tertiary);
   }
 
   .dict-search-form {

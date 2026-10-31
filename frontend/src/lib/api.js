@@ -328,3 +328,10 @@ export async function stopSpeaking() {
   if (!go || !go.StopSpeaking) return;
   return go.StopSpeaking();
 }
+
+// Similarly spelled words, offered when a lookup finds nothing
+export async function suggestWords(word) {
+  const go = getGoBinding();
+  if (!go || !go.SuggestWords) return [];
+  return (await go.SuggestWords(word)) || [];
+}
