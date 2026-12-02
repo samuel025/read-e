@@ -37,6 +37,11 @@ func main() {
 		os.Exit(installVoice())
 	}
 
+	// `read-e --install-edge-voice` sets up the online Microsoft Edge neural voice
+	if len(os.Args) > 1 && os.Args[1] == "--install-edge-voice" {
+		os.Exit(installEdgeVoice())
+	}
+
 	app := NewApp()
 
 	err := wails.Run(&options.App{

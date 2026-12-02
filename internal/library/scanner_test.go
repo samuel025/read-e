@@ -85,3 +85,21 @@ func TestScanner(t *testing.T) {
 		t.Errorf("unexpected meta from ScanFile: %+v", meta)
 	}
 }
+
+func TestCountPDFPagesNoDoubleCountAcrossChunks(t *testing.T) {
+	// Put a page marker so it straddles the 128 KiB read boundary's 64-byte carry-over
+	const chunk = 128 * 1024
+	data := make([]byte, 0, 2*chunk)
+	marker := []byte("/Type /Page ")
+	pad := func(n int) { data = append(data, make([]byte, n)...) }
+	pad(chunk - 40) // marker sits entirely inside the last 64 bytes of chunk one
+	data = append(data, marker...)
+	pad(2*chunk - len(data))
+	path := filepath.Join(t.TempDir(), "x.pdf")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := library.CountPDFPages(path); got != 1 {
+		t.Fatalf("CountPDFPages = %d, want 1", got)
+	}
+}

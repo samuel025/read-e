@@ -12,8 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
-	"golang.org/x/net/html"
 	nethtml "golang.org/x/net/html"
 )
 
@@ -23,6 +23,9 @@ type Reader struct {
 	files        map[string]*zip.File // lowercased, cleaned name -> entry
 	opfDir       string
 	manifest     map[string]ManifestItem
+	manifestIDs  []string // manifest ids in document order, so cover fallbacks are deterministic
+	coverMetaID  string   // <meta name="cover" content="..."> from the OPF
+	coverOnce    sync.Once
 	spine        []SpineItem
 	spineTocID   string
 	meta         BookInfo
@@ -182,7 +185,15 @@ func (r *Reader) Close() error {
 	return nil
 }
 
+// Info returns the book's metadata including its cover image (extracted on first use).
 func (r *Reader) Info() BookInfo {
+	r.coverOnce.Do(func() { r.meta.CoverBase64 = r.CoverImage() })
+	return r.meta
+}
+
+// Summary is Info without the cover: opening a book for reading does not need to
+// read and base64-encode its cover image.
+func (r *Reader) Summary() BookInfo {
 	return r.meta
 }
 
@@ -215,32 +226,35 @@ func (r *Reader) ChapterHTML(spineIndex int) (string, error) {
 }
 
 func (r *Reader) CoverImage() string {
-	coverID := r.findCoverID()
-
-	if coverID != "" {
-		if item, ok := r.manifest[coverID]; ok {
-			return r.fileToDataURI(r.resolvePath(item.Href))
-		}
-	}
-
-	for _, item := range r.manifest {
-		if strings.Contains(item.Properties, "cover-image") {
-			return r.fileToDataURI(r.resolvePath(item.Href))
-		}
-	}
-
-	for _, item := range r.manifest {
-		if strings.HasPrefix(item.MediaType, "image/") {
-			lower := strings.ToLower(item.Href)
-			if strings.Contains(lower, "cover") {
-				return r.fileToDataURI(r.resolvePath(item.Href))
+	if r.coverMetaID != "" {
+		if item, ok := r.manifest[r.coverMetaID]; ok {
+			if uri := r.fileToDataURI(r.resolvePath(item.Href)); uri != "" {
+				return uri
 			}
 		}
 	}
 
-	for _, item := range r.manifest {
-		if strings.HasPrefix(item.MediaType, "image/") {
-			return r.fileToDataURI(r.resolvePath(item.Href))
+	for _, id := range r.manifestIDs {
+		if item := r.manifest[id]; strings.Contains(item.Properties, "cover-image") {
+			if uri := r.fileToDataURI(r.resolvePath(item.Href)); uri != "" {
+				return uri
+			}
+		}
+	}
+
+	for _, id := range r.manifestIDs {
+		if item := r.manifest[id]; strings.HasPrefix(item.MediaType, "image/") && strings.Contains(strings.ToLower(item.Href), "cover") {
+			if uri := r.fileToDataURI(r.resolvePath(item.Href)); uri != "" {
+				return uri
+			}
+		}
+	}
+
+	for _, id := range r.manifestIDs {
+		if item := r.manifest[id]; strings.HasPrefix(item.MediaType, "image/") {
+			if uri := r.fileToDataURI(r.resolvePath(item.Href)); uri != "" {
+				return uri
+			}
 		}
 	}
 
@@ -286,7 +300,17 @@ func (r *Reader) parseOPF(opfPath string) error {
 		r.meta.Language = pkg.Metadata.Language[0]
 	}
 
+	for _, m := range pkg.Metadata.Meta {
+		if m.Name == "cover" && m.Content != "" {
+			r.coverMetaID = m.Content
+			break
+		}
+	}
+
 	for _, item := range pkg.Manifest.Items {
+		if _, dup := r.manifest[item.ID]; !dup {
+			r.manifestIDs = append(r.manifestIDs, item.ID)
+		}
 		r.manifest[item.ID] = ManifestItem{
 			ID:         item.ID,
 			Href:       item.Href,
@@ -305,39 +329,8 @@ func (r *Reader) parseOPF(opfPath string) error {
 	}
 	r.spineTocID = pkg.Spine.Toc
 	r.meta.SpineCount = len(r.spine)
-	r.meta.CoverBase64 = r.CoverImage()
 
 	return nil
-}
-
-func (r *Reader) findCoverID() string {
-	opfPath := ""
-	containerData, err := r.readFile("META-INF/container.xml")
-	if err != nil {
-		return ""
-	}
-	var c containerXML
-	if err := xml.Unmarshal(containerData, &c); err != nil || len(c.Rootfiles.Rootfile) == 0 {
-		return ""
-	}
-	opfPath = c.Rootfiles.Rootfile[0].FullPath
-
-	data, err := r.readFile(opfPath)
-	if err != nil {
-		return ""
-	}
-
-	var pkg opfPackage
-	if err := xml.Unmarshal(data, &pkg); err != nil {
-		return ""
-	}
-
-	for _, m := range pkg.Metadata.Meta {
-		if m.Name == "cover" && m.Content != "" {
-			return m.Content
-		}
-	}
-	return ""
 }
 
 func (r *Reader) parseTOC() {
@@ -748,6 +741,12 @@ func (r *Reader) readFile(name string) ([]byte, error) {
 
 	f, ok := r.files[strings.ToLower(name)]
 	if !ok {
+		// hrefs in the OPF are URL-encoded ("Chapter%201.xhtml"); zip names are not
+		if dec, err := url.PathUnescape(name); err == nil && dec != name {
+			f, ok = r.files[strings.ToLower(path.Clean(dec))]
+		}
+	}
+	if !ok {
 		return nil, fmt.Errorf("file %q not found in epub", name)
 	}
 	rc, err := f.Open()
@@ -938,6 +937,7 @@ func (r *Reader) Search(query string) []SearchResult {
 	}
 
 	lowerQuery := strings.ToLower(query)
+	origQuery := query
 	var results []SearchResult
 
 	for idx, item := range r.spine {
@@ -949,6 +949,11 @@ func (r *Reader) Search(query string) []SearchResult {
 
 		plainText := stripHTML(string(data))
 		lowerText := strings.ToLower(plainText)
+		if len(lowerText) != len(plainText) {
+			// Lowercasing changed byte lengths (e.g. "İ"), so offsets would not line up
+			lowerText = plainText
+			lowerQuery = origQuery
+		}
 
 		pos := 0
 		matchCount := 0
@@ -967,9 +972,15 @@ func (r *Reader) Search(query string) []SearchResult {
 				if start < 0 {
 					start = 0
 				}
-				end := absIdx + len(query) + 40
+				for start > 0 && !utf8.RuneStart(plainText[start]) {
+					start--
+				}
+				end := absIdx + len(lowerQuery) + 40
 				if end > len(plainText) {
 					end = len(plainText)
+				}
+				for end < len(plainText) && !utf8.RuneStart(plainText[end]) {
+					end++
 				}
 				snippet := plainText[start:end]
 				if start > 0 {
@@ -1200,32 +1211,32 @@ func stripHTML(s string) string {
 	// document is swallowed as title text and the word count becomes zero.
 	s = fixSelfClosingTags(s)
 	var b strings.Builder
-	z := html.NewTokenizer(strings.NewReader(s))
+	z := nethtml.NewTokenizer(strings.NewReader(s))
 	skipDepth := 0
 
 	for {
 		tt := z.Next()
 		switch tt {
-		case html.ErrorToken:
+		case nethtml.ErrorToken:
 			return strings.Join(strings.Fields(b.String()), " ")
-		case html.StartTagToken:
+		case nethtml.StartTagToken:
 			tn, _ := z.TagName()
 			tag := strings.ToLower(string(tn))
 			if tag == "head" || tag == "style" || tag == "script" || tag == "svg" || tag == "xml" {
 				skipDepth++
 			}
-		case html.EndTagToken:
+		case nethtml.EndTagToken:
 			tn, _ := z.TagName()
 			tag := strings.ToLower(string(tn))
 			if (tag == "head" || tag == "style" || tag == "script" || tag == "svg" || tag == "xml") && skipDepth > 0 {
 				skipDepth--
 			}
-		case html.TextToken:
+		case nethtml.TextToken:
 			if skipDepth == 0 {
 				b.Write(z.Text())
 				b.WriteByte(' ')
 			}
-		case html.CommentToken, html.DoctypeToken:
+		case nethtml.CommentToken, nethtml.DoctypeToken:
 			// ignore HTML comments and doctypes
 		}
 	}

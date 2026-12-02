@@ -314,7 +314,7 @@ func (a *App) OpenBook(bookID string) (epub.BookInfo, error) {
 	if err != nil {
 		return epub.BookInfo{}, err
 	}
-	info := reader.Info()
+	info := reader.Summary()
 	info.Format = "epub"
 	if metaErr == nil && meta.TotalCount <= 0 && info.SpineCount > 0 {
 		_ = a.store.UpdateBookTotalCount(bookID, info.SpineCount)
@@ -596,10 +596,10 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(r.URL.Path, "/pdf/") {
-		rawID := strings.TrimPrefix(r.URL.Path, "/pdf/")
-		bookID, unescapeErr := url.PathUnescape(rawID)
+		// URL.Path is already decoded; decode the raw form once, like the other routes
+		bookID, unescapeErr := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/pdf/"))
 		if unescapeErr != nil {
-			bookID = rawID
+			bookID = strings.TrimPrefix(r.URL.Path, "/pdf/")
 		}
 		if filePath := a.filePathFor(bookID); filePath != "" {
 			if _, statErr := os.Stat(filePath); statErr == nil {

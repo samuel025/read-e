@@ -47,11 +47,11 @@
   let renderQueue = [];
   let renderRAFId = null;
   let activeRenders = 0;
-  const MAX_CONCURRENT_RENDERS = 1;
-  const PRE_RENDER_AHEAD = 1;
-  const PRE_RENDER_BEHIND = 0;
-  const EVICT_BEHIND = 1;
-  const EVICT_AHEAD = 2;
+  const MAX_CONCURRENT_RENDERS = 2;
+  const PRE_RENDER_AHEAD = 3;
+  const PRE_RENDER_BEHIND = 1;
+  const EVICT_BEHIND = 3;
+  const EVICT_AHEAD = 5;
   // Upper bound on canvas pixels per page (4 bytes each); at high zoom a page
   // would otherwise need ~50 MB.
   const MAX_CANVAS_PIXELS = 10_000_000;
@@ -230,6 +230,9 @@
       try {
         currentLoadingTask = pdfjsLib.getDocument({
           url: `/pdf/${encodeURIComponent(bookId)}`,
+          // Every range request is a round trip through the asset server; the 64 KB
+          // default means hundreds of them for a large or image-heavy PDF.
+          rangeChunkSize: 2 * 1024 * 1024,
           cMapUrl: '/pdfjs/cmaps/',
           cMapPacked: true,
           standardFontDataUrl: '/pdfjs/standard_fonts/',
@@ -1140,7 +1143,7 @@
     activeNotePopover = null;
   }
 
-  function scrollToPage(pageNumber, offsetTop = 0, behavior = 'smooth') {
+  function scrollToPage(pageNumber, offsetTop = 0, behavior = 'auto') {
     if (!viewportEl) return;
     const pageIndex = Math.max(0, Math.min(numPages - 1, pageNumber - 1));
     const pageTop = pageTops[pageIndex] || 0;

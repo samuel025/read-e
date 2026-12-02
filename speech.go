@@ -161,6 +161,9 @@ func copyWithGain(dst io.WriteCloser, src io.Reader, gain float64) {
 			chunk := data[:even]
 			applyGain(chunk, gain)
 			if _, werr := dst.Write(chunk); werr != nil {
+				// The player is gone; keep draining so the synthesizer is not left
+				// blocked on a full pipe (Wait would then never return).
+				_, _ = io.Copy(io.Discard, src)
 				return
 			}
 		}
@@ -170,13 +173,25 @@ func copyWithGain(dst io.WriteCloser, src io.Reader, gain float64) {
 	}
 }
 
-func lookupSpeechEngine() string {
-	if p, ok := findPiper(); ok {
+func lookupSpeechEngine() string { return lookupSpeechEngineSkipping("") }
+
+// lookupSpeechEngineSkipping is lookupSpeechEngine ignoring one engine, used to
+// fall back when the preferred one fails (e.g. the online voice while offline).
+func lookupSpeechEngineSkipping(skip string) string {
+	if skip != "edge" {
+		if _, ok := findEdge(); ok {
+			return "edge"
+		}
+	}
+	if p, ok := findPiper(); ok && skip != "piper" {
 		if _, hasPlayer := p.player(); hasPlayer {
 			return "piper"
 		}
 	}
 	for _, name := range speechEngines {
+		if name == skip {
+			continue
+		}
 		if _, err := exec.LookPath(name); err == nil {
 			return name
 		}
@@ -186,11 +201,12 @@ func lookupSpeechEngine() string {
 
 // prefetched is a chunk of speech synthesized ahead of time.
 type prefetched struct {
-	text  string
-	speed float64
-	done  chan struct{}
-	data  []byte
-	err   error
+	engine string
+	text   string
+	speed  float64
+	done   chan struct{}
+	data   []byte
+	err    error
 }
 
 // synthesizePiper renders text to raw PCM with Piper.
@@ -218,37 +234,50 @@ func piperSynthCommand(setup piperSetup, speed float64) *exec.Cmd {
 }
 
 // PrefetchSpeech starts synthesizing the chunk that will be read next, so there
-// is no pause while the voice reloads. It does nothing for other engines.
+// is no pause while the voice reloads (or, for the online voice, the network
+// round trip). It does nothing for the simple engines.
 func (a *App) PrefetchSpeech(text string, speed float64) {
 	speed = normalizeSpeed(speed)
-	if text == "" || lookupSpeechEngine() != "piper" {
+	engine := lookupSpeechEngine()
+	if text == "" || (engine != "piper" && engine != "edge") {
 		return
 	}
-	setup, ok := findPiper()
-	if !ok {
-		return
+	synth := func() ([]byte, error) { return nil, fmt.Errorf("no engine") }
+	switch engine {
+	case "piper":
+		setup, ok := findPiper()
+		if !ok {
+			return
+		}
+		synth = func() ([]byte, error) { return synthesizePiper(setup, text, speed) }
+	case "edge":
+		bin, ok := findEdge()
+		if !ok {
+			return
+		}
+		synth = func() ([]byte, error) { return synthesizeEdge(bin, text, speed) }
 	}
 	a.speechMu.Lock()
-	if a.speechNext != nil && a.speechNext.text == text && a.speechNext.speed == speed {
+	if n := a.speechNext; n != nil && n.engine == engine && n.text == text && n.speed == speed {
 		a.speechMu.Unlock()
 		return
 	}
-	pf := &prefetched{text: text, speed: speed, done: make(chan struct{})}
+	pf := &prefetched{engine: engine, text: text, speed: speed, done: make(chan struct{})}
 	a.speechNext = pf
 	a.speechMu.Unlock()
 
 	go func() {
-		pf.data, pf.err = synthesizePiper(setup, text, speed)
+		pf.data, pf.err = synth()
 		close(pf.done)
 	}()
 }
 
 // takePrefetched returns the prefetched audio for text, if there is any.
-func (a *App) takePrefetched(text string, speed float64) *prefetched {
+func (a *App) takePrefetched(engine, text string, speed float64) *prefetched {
 	a.speechMu.Lock()
 	defer a.speechMu.Unlock()
 	pf := a.speechNext
-	if pf == nil || pf.text != text || pf.speed != speed {
+	if pf == nil || pf.engine != engine || pf.text != text || pf.speed != speed {
 		return nil
 	}
 	a.speechNext = nil
@@ -272,18 +301,62 @@ func (a *App) Speak(text string, speed float64, volume int) error {
 	if text == "" {
 		return nil
 	}
+	err := a.speakWith(engine, text, speed, volume)
+	if err != nil && engine == "edge" {
+		// The online voice failed (offline, blocked, ...): use the next engine instead
+		if next := lookupSpeechEngineSkipping("edge"); next != "" {
+			return a.speakWith(next, text, speed, volume)
+		}
+	}
+	return err
+}
+
+func (a *App) speakWith(engine, text string, speed float64, volume int) error {
 	speed = normalizeSpeed(speed)
 	volume = normalizeVolume(volume)
 
+	// Remember the generation before any setup: a StopSpeaking that lands while the
+	// commands are being built must still cancel this chunk.
+	a.speechMu.Lock()
+	gen := a.speechGen
+	a.speechMu.Unlock()
+
 	var cmds []*exec.Cmd
 	var copyDone chan struct{} // closed when the gain stage has passed everything on
-	if engine == "piper" {
+	if engine == "edge" {
+		bin, _ := findEdge()
+		var mp3 []byte
+		var err error
+		if pf := a.takePrefetched(engine, text, speed); pf != nil {
+			<-pf.done
+			mp3, err = pf.data, pf.err
+		}
+		if len(mp3) == 0 {
+			mp3, err = synthesizeEdge(bin, text, speed)
+		}
+		if err != nil {
+			return err
+		}
+		a.speechMu.Lock()
+		stopped := a.speechGen != gen
+		a.speechMu.Unlock()
+		if stopped {
+			return nil
+		}
+		playerArgs, ok := mp3Player(float64(volume) / 100)
+		if !ok {
+			return fmt.Errorf("no mp3 player found (install ffmpeg or mpv)")
+		}
+		play := exec.Command(playerArgs[0], playerArgs[1:]...)
+		play.Stdin = bytes.NewReader(mp3)
+		cmds = []*exec.Cmd{play}
+	} else if engine == "piper" {
 		setup, _ := findPiper()
 		playerArgs, _ := setup.player()
 		play := exec.Command(playerArgs[0], playerArgs[1:]...)
 		gain := float64(volume) / 100
 
-		if pf := a.takePrefetched(text, speed); pf != nil {
+		if pf := a.takePrefetched(engine, text, speed); pf != nil {
 			<-pf.done
 			if pf.err == nil && len(pf.data) > 0 {
 				// Already synthesized while the previous chunk was playing
@@ -321,8 +394,11 @@ func (a *App) Speak(text string, speed float64, volume int) error {
 	}
 
 	a.speechMu.Lock()
+	if a.speechGen != gen {
+		a.speechMu.Unlock()
+		return nil // stopped before it began
+	}
 	a.speechCmds = cmds
-	gen := a.speechGen
 	a.speechMu.Unlock()
 
 	// Start the player first so it is ready to consume the synthesizer's output

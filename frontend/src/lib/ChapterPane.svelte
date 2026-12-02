@@ -548,8 +548,14 @@
     // in WebKitGTK, so make the image URLs served by Go (/epub/...) absolute.
     chapter = chapter.replace(/(["'])\/epub\//g, `$1${window.location.origin}/epub/`);
 
+    // The frame is same-origin (the reader script needs the parent), so scripts and
+    // inline handlers that come from the book itself could reach the app's Go bindings.
+    // Only the reader's own script, which carries this nonce, is allowed to run.
+    const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+    const csp = `<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-${nonce}'; object-src 'none'">`;
+
     const script = `
-      <script>
+      <script nonce="${nonce}">
         (function() {
           var bookId = ${JSON.stringify(bookId || '')};
           var spineIndex = ${spineIndex || 0};
@@ -1622,9 +1628,11 @@
       </` + `script>
     `;
 
-    const injection = css + script;
-    if (chapter.includes('<head') || chapter.includes('<HEAD')) {
-      return chapter.replace(/<head[^>]*>/i, '$&' + injection);
+    // The policy goes first so it covers everything after it. A replacer function is
+    // used because a replacement string would interpret "$&", "$1" etc. in the script.
+    const injection = csp + css + script;
+    if (/<head[\s>]/i.test(chapter)) {
+      return chapter.replace(/<head[^>]*>/i, (m) => m + injection);
     }
     return `<!DOCTYPE html><html><head>${injection}</head><body>${chapter}</body></html>`;
   }

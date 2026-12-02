@@ -175,40 +175,6 @@ func (s *Store) migrate() error {
 
 	s.shrinkStoredCovers()
 
-	// Backfill any existing books with total_count <= 0
-	rows, err := s.db.Query("SELECT id, file_path, format FROM books WHERE total_count <= 0")
-	if err == nil {
-		type fixItem struct {
-			id    string
-			count int
-		}
-		var fixes []fixItem
-		for rows.Next() {
-			var id, path, format string
-			if err := rows.Scan(&id, &path, &format); err == nil {
-				if _, statErr := os.Stat(path); statErr == nil {
-					var count int
-					if format == "pdf" {
-						count = library.CountPDFPages(path)
-					} else {
-						if r, err := epub.Open(path); err == nil {
-							count = r.Info().SpineCount
-							r.Close()
-						}
-					}
-					if count > 0 {
-						fixes = append(fixes, fixItem{id: id, count: count})
-					}
-				}
-			}
-		}
-		rows.Close()
-
-		for _, fix := range fixes {
-			_, _ = s.db.Exec("UPDATE books SET total_count = ? WHERE id = ?", fix.count, fix.id)
-		}
-	}
-
 	return nil
 }
 
@@ -312,7 +278,7 @@ func (s *Store) GetBooks() ([]library.BookMeta, error) {
 				b.TotalCount = library.CountPDFPages(b.FilePath)
 			} else {
 				if r, err := epub.Open(b.FilePath); err == nil {
-					b.TotalCount = r.Info().SpineCount
+					b.TotalCount = r.Summary().SpineCount
 					r.Close()
 				}
 			}
@@ -604,8 +570,10 @@ func (s *Store) GetReadingInsights() (ReadingInsights, error) {
 
 	if len(insights.DailyData) > 0 {
 		lastSessionDate, _ := time.Parse("2006-01-02", insights.DailyData[len(insights.DailyData)-1].Date)
+		// Session dates parse as UTC midnights, so build "today" the same way; using the
+		// local zone made yesterday look two days old west of UTC.
 		now := time.Now()
-		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		diffDays := today.Sub(lastSessionDate).Hours() / 24.0
 		if diffDays <= 1.0 {
 			currentStreak = streakCounter

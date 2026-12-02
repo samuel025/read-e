@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"epub-reader/internal/epub"
@@ -31,8 +32,12 @@ func CountPDFPages(filePath string) int {
 		n, err := f.Read(buf)
 		if n > 0 {
 			chunk := append(overlap, buf[:n]...)
-			matches := pdfPageRegex.FindAll(chunk, -1)
-			count += len(matches)
+			// A match lying wholly inside the carried-over tail was already counted
+			for _, loc := range pdfPageRegex.FindAllIndex(chunk, -1) {
+				if loc[1] > len(overlap) {
+					count++
+				}
+			}
 
 			if maxCountHeader == 0 {
 				cMatches := pdfCountRegex.FindAllSubmatch(chunk, -1)
@@ -65,30 +70,44 @@ func CountPDFPages(filePath string) int {
 }
 
 func ScanFolder(folderPath string) ([]BookMeta, error) {
-	var books []BookMeta
-
+	var paths []string
 	err := filepath.Walk(folderPath, func(p string, info os.FileInfo, err error) error {
-		if err != nil {
+		if err != nil || info.IsDir() {
 			return nil
 		}
-		if info.IsDir() {
-			return nil
+		if ext := strings.ToLower(filepath.Ext(info.Name())); ext == ".epub" || ext == ".pdf" {
+			paths = append(paths, p)
 		}
-		ext := strings.ToLower(filepath.Ext(info.Name()))
-		if ext != ".epub" && ext != ".pdf" {
-			return nil
-		}
-
-		meta, parseErr := extractMeta(p)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", p, parseErr)
-			return nil
-		}
-
-		books = append(books, meta)
 		return nil
 	})
 
+	// Parsing a book (zip, OPF, cover) is independent work, so do it in parallel
+	metas := make([]BookMeta, len(paths))
+	ok := make([]bool, len(paths))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i, p := range paths {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, p string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			meta, parseErr := extractMeta(p)
+			if parseErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", p, parseErr)
+				return
+			}
+			metas[i], ok[i] = meta, true
+		}(i, p)
+	}
+	wg.Wait()
+
+	var books []BookMeta
+	for i := range metas {
+		if ok[i] {
+			books = append(books, metas[i])
+		}
+	}
 	return books, err
 }
 
